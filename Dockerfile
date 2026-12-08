@@ -36,5 +36,5 @@ USER node
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "npx prisma db push --accept-data-loss && node dist/main.js"]
+CMD ["sh", "-c", "n=0; until [ $n -ge 10 ]; do npx prisma db push --accept-data-loss && break; n=$((n+1)); echo \"Waiting for database ($n/10)...\"; sleep 3; done; if [ $n -ge 10 ]; then exit 1; fi; exec node dist/main.js"]
 
