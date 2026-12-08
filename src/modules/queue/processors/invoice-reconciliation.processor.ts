@@ -36,22 +36,34 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
     }
 
     const pattern = process.env.SRI_RECONCILIATION_CRON || '* * * * *';
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await this.reconciliationQueue.upsertJobScheduler(
-        'sri-invoice-reconciliation-job',
-        { pattern },
-        {
-          name: RECONCILE_INVOICES_JOB,
-          opts: {
-            removeOnComplete: 20,
-            removeOnFail: 20,
+      await Promise.race([
+        this.reconciliationQueue.upsertJobScheduler(
+          'sri-invoice-reconciliation-job',
+          { pattern },
+          {
+            name: RECONCILE_INVOICES_JOB,
+            opts: {
+              removeOnComplete: 20,
+              removeOnFail: 20,
+            },
           },
-        },
-      );
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Redis scheduler registration timed out after 5000ms')),
+            5000,
+          );
+          timer.unref?.();
+        }),
+      ]);
       this.logger.log(`Registered SRI Invoice Reconciliation scheduler (${pattern})`);
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error);
       this.logger.warn(`Could not register SRI Invoice Reconciliation scheduler: ${msg}`);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

@@ -36,19 +36,29 @@ export class SriCatastroProcessor extends WorkerHost implements OnModuleInit {
     }
 
     const pattern = process.env.SRI_CATASTRO_SYNC_CRON || '0 3 * * 1';
+    let timer: NodeJS.Timeout | undefined;
     try {
-      await this.catastroQueue.upsertJobScheduler(
-        'sri-catastro-weekly-sync',
-        { pattern },
-        {
-          name: SYNC_CATALOGS_JOB,
-          data: { source: 'ALL', force: false },
-          opts: {
-            removeOnComplete: 20,
-            removeOnFail: 20,
+      await Promise.race([
+        this.catastroQueue.upsertJobScheduler(
+          'sri-catastro-weekly-sync',
+          { pattern },
+          {
+            name: SYNC_CATALOGS_JOB,
+            data: { source: 'ALL', force: false },
+            opts: {
+              removeOnComplete: 20,
+              removeOnFail: 20,
+            },
           },
-        },
-      );
+        ),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Redis scheduler registration timed out after 5000ms')),
+            5000,
+          );
+          timer.unref?.();
+        }),
+      ]);
       this.logger.log(`Registered SRI Catastro job scheduler (${pattern})`);
 
       if (process.env.SRI_CATASTRO_SYNC_ON_BOOT === 'true') {
@@ -65,6 +75,8 @@ export class SriCatastroProcessor extends WorkerHost implements OnModuleInit {
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error);
       this.logger.warn(`Could not register SRI Catastro scheduler: ${msg}`);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
