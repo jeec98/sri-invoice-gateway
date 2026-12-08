@@ -1,6 +1,6 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Logger } from '@nestjs/common';
-import { Job } from 'bullmq';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
+import { Logger, Optional } from '@nestjs/common';
+import { Job, Queue } from 'bullmq';
 import { Prisma } from '@prisma/client';
 import * as fs from 'node:fs/promises';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -9,7 +9,11 @@ import { XadesBesSignerService } from '../crypto/xades-bes-signer.service';
 import { XmlBuilderService } from '../invoices/services/xml-builder.service';
 import { CreateInvoiceDto } from '../invoices/dto/create-invoice.dto';
 import { CreateRetentionDto } from '../invoices/dto/create-retention.dto';
-import { SRI_INVOICE_QUEUE } from '../invoices/invoices.constants';
+import {
+  RECONCILE_SINGLE_INVOICE_JOB,
+  SRI_INVOICE_QUEUE,
+  SRI_RECONCILIATION_QUEUE,
+} from '../invoices/invoices.constants';
 import {
   SriAutorizacionResult,
   SriMessage,
@@ -24,7 +28,9 @@ export interface InvoiceQueueJobData {
   claveAcceso: string;
 }
 
-@Processor(SRI_INVOICE_QUEUE)
+@Processor(SRI_INVOICE_QUEUE, {
+  stalledInterval: 120_000,
+})
 export class InvoiceQueueConsumer extends WorkerHost {
   private readonly logger = new Logger(InvoiceQueueConsumer.name);
 
@@ -35,6 +41,9 @@ export class InvoiceQueueConsumer extends WorkerHost {
     private readonly xadesSigner: XadesBesSignerService,
     private readonly sriSoapClient: SriSoapClientService,
     private readonly webhookService: WebhookService,
+    @Optional()
+    @InjectQueue(SRI_RECONCILIATION_QUEUE)
+    private readonly reconciliationQueue?: Queue,
   ) {
     super();
   }
@@ -228,16 +237,12 @@ export class InvoiceQueueConsumer extends WorkerHost {
       }
 
       if (authResult.estado === 'EN PROCESO') {
-        await this.prisma.invoiceJob.update({
-          where: { id: invoiceJobId },
-          data: {
-            status: 'EN_PROCESO',
-            numeroAutorizacion: authResult.numeroAutorizacion,
-            fechaAutorizacion: authResult.fechaAutorizacion
-              ? new Date(authResult.fechaAutorizacion)
-              : undefined,
-            sriMessages: authResult.mensajes as unknown as Prisma.InputJsonValue,
-          },
+        await this.markPendingAndScheduleReconciliation(invoiceJobId, {
+          numeroAutorizacion: authResult.numeroAutorizacion,
+          fechaAutorizacion: authResult.fechaAutorizacion
+            ? new Date(authResult.fechaAutorizacion)
+            : undefined,
+          sriMessages: authResult.mensajes,
         });
         return;
       }
@@ -272,12 +277,8 @@ export class InvoiceQueueConsumer extends WorkerHost {
             tipo: 'ADVERTENCIA',
           },
         ];
-        await this.prisma.invoiceJob.update({
-          where: { id: invoiceJobId },
-          data: {
-            status: 'EN_PROCESO',
-            sriMessages: transientNote as unknown as Prisma.InputJsonValue,
-          },
+        await this.markPendingAndScheduleReconciliation(invoiceJobId, {
+          sriMessages: transientNote,
         });
         return;
       }
@@ -336,12 +337,8 @@ export class InvoiceQueueConsumer extends WorkerHost {
             tipo: 'ADVERTENCIA',
           },
         ];
-        await this.prisma.invoiceJob.update({
-          where: { id: invoiceJobId },
-          data: {
-            status: 'EN_PROCESO',
-            sriMessages: transientNote as unknown as Prisma.InputJsonValue,
-          },
+        await this.markPendingAndScheduleReconciliation(invoiceJobId, {
+          sriMessages: transientNote,
         });
         return;
       }
@@ -375,14 +372,59 @@ export class InvoiceQueueConsumer extends WorkerHost {
       },
     ];
 
+    await this.markPendingAndScheduleReconciliation(invoiceJobId, {
+      numeroAutorizacion: authResult?.numeroAutorizacion || null,
+      sriMessages: pendingMessages,
+    });
+  }
+
+  private async markPendingAndScheduleReconciliation(
+    invoiceJobId: string,
+    data: {
+      numeroAutorizacion?: string | null;
+      fechaAutorizacion?: Date;
+      sriMessages: SriMessage[];
+    },
+  ): Promise<void> {
     await this.prisma.invoiceJob.update({
       where: { id: invoiceJobId },
       data: {
         status: 'EN_PROCESO',
-        numeroAutorizacion: authResult?.numeroAutorizacion || null,
-        sriMessages: pendingMessages as unknown as Prisma.InputJsonValue,
+        ...(data.numeroAutorizacion !== undefined
+          ? { numeroAutorizacion: data.numeroAutorizacion }
+          : {}),
+        ...(data.fechaAutorizacion !== undefined
+          ? { fechaAutorizacion: data.fechaAutorizacion }
+          : {}),
+        sriMessages: data.sriMessages as unknown as Prisma.InputJsonValue,
       },
     });
+
+    if (!this.reconciliationQueue) {
+      return;
+    }
+
+    const delayMs = Number(process.env.SRI_RECONCILIATION_INITIAL_DELAY_MS || 5 * 60 * 1000);
+    try {
+      await this.reconciliationQueue.add(
+        RECONCILE_SINGLE_INVOICE_JOB,
+        { invoiceJobId, attempt: 1 },
+        {
+          jobId: `reconcile-${invoiceJobId}-1`,
+          delay: delayMs,
+          removeOnComplete: true,
+          removeOnFail: 20,
+        },
+      );
+      this.logger.log(
+        `Scheduled delayed reconciliation for InvoiceJob ${invoiceJobId} in ${delayMs}ms`,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `Could not schedule delayed reconciliation for InvoiceJob ${invoiceJobId}: ${msg}`,
+      );
+    }
   }
 
   private async finalizeAndNotify(params: {

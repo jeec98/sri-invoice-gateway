@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { InvoiceReconciliationProcessor } from '../processors/invoice-reconciliation.processor';
 import {
   RECONCILE_INVOICES_JOB,
+  RECONCILE_SINGLE_INVOICE_JOB,
   SRI_RECONCILIATION_QUEUE,
 } from '../../invoices/invoices.constants';
 
@@ -12,11 +13,13 @@ describe('InvoiceReconciliationProcessor — Distributed Scheduler & Reconciliat
   let prismaMock: {
     invoiceJob: {
       findMany: ReturnType<typeof vi.fn>;
+      findUnique: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
     };
   };
   let queueMock: {
     upsertJobScheduler: ReturnType<typeof vi.fn>;
+    add: ReturnType<typeof vi.fn>;
   };
   let sriSoapMock: {
     autorizacionComprobante: ReturnType<typeof vi.fn>;
@@ -32,11 +35,13 @@ describe('InvoiceReconciliationProcessor — Distributed Scheduler & Reconciliat
     prismaMock = {
       invoiceJob: {
         findMany: vi.fn(),
+        findUnique: vi.fn(),
         update: vi.fn(),
       },
     };
     queueMock = {
       upsertJobScheduler: vi.fn().mockResolvedValue(undefined),
+      add: vi.fn().mockResolvedValue(undefined),
     };
     sriSoapMock = {
       autorizacionComprobante: vi.fn(),
@@ -83,7 +88,7 @@ describe('InvoiceReconciliationProcessor — Distributed Scheduler & Reconciliat
       expect(queueMock.upsertJobScheduler).not.toHaveBeenCalled();
     });
 
-    it('should register distributed recurring scheduler with default cron "* * * * *" and retention options', async () => {
+    it('should skip cron scheduler registration by default when SRI_RECONCILIATION_CRON is unset (event-driven delayed jobs only)', async () => {
       process.env.NODE_ENV = 'production';
       process.env.SRI_RECONCILIATION_ENABLED = 'true';
       delete process.env.SRI_RECONCILIATION_CRON;
@@ -97,17 +102,7 @@ describe('InvoiceReconciliationProcessor — Distributed Scheduler & Reconciliat
 
       await processor.onModuleInit();
 
-      expect(queueMock.upsertJobScheduler).toHaveBeenCalledWith(
-        'sri-invoice-reconciliation-job',
-        { pattern: '* * * * *' },
-        {
-          name: RECONCILE_INVOICES_JOB,
-          opts: {
-            removeOnComplete: 20,
-            removeOnFail: 20,
-          },
-        },
-      );
+      expect(queueMock.upsertJobScheduler).not.toHaveBeenCalled();
     });
 
     it('should respect custom SRI_RECONCILIATION_CRON environment variable', async () => {
@@ -127,7 +122,13 @@ describe('InvoiceReconciliationProcessor — Distributed Scheduler & Reconciliat
       expect(queueMock.upsertJobScheduler).toHaveBeenCalledWith(
         'sri-invoice-reconciliation-job',
         { pattern: '*/5 * * * *' },
-        expect.any(Object),
+        {
+          name: RECONCILE_INVOICES_JOB,
+          opts: {
+            removeOnComplete: 20,
+            removeOnFail: 20,
+          },
+        },
       );
     });
   });
@@ -169,6 +170,13 @@ describe('InvoiceReconciliationProcessor — Distributed Scheduler & Reconciliat
           updatedAt: {
             lte: expect.any(Date),
           },
+        },
+        select: {
+          id: true,
+          claveAcceso: true,
+          ambiente: true,
+          referenceId: true,
+          webhookUrl: true,
         },
         orderBy: { createdAt: 'asc' },
         take: 50,
@@ -384,6 +392,94 @@ describe('InvoiceReconciliationProcessor — Distributed Scheduler & Reconciliat
           status: 'AUTORIZADO',
         }),
       );
+    });
+  });
+
+  describe('process (Delayed Single Invoice Reconciliation)', () => {
+    it('should reconcile a single delayed invoice directly without running findMany sweep', async () => {
+      const pendingInvoice = {
+        id: 'inv-single-1',
+        status: 'EN_PROCESO',
+        referenceId: 'REF-SINGLE-1',
+        claveAcceso: '0101202601179001234500110010010000000101234567810',
+        ambiente: '1',
+        webhookUrl: 'https://saas.example.com/webhook',
+      };
+      prismaMock.invoiceJob.findUnique.mockResolvedValueOnce(pendingInvoice);
+      sriSoapMock.autorizacionComprobante.mockResolvedValueOnce({
+        estado: 'AUTORIZADO',
+        numeroAutorizacion: pendingInvoice.claveAcceso,
+        fechaAutorizacion: '2026-11-07T10:05:00-05:00',
+        authorizedXml: '<autorizacion><estado>AUTORIZADO</estado></autorizacion>',
+        mensajes: [],
+        rawXml: '',
+      });
+
+      const processor = new InvoiceReconciliationProcessor(
+        prismaMock as never,
+        queueMock as never,
+        sriSoapMock as never,
+        webhookMock as never,
+      );
+
+      await processor.process({
+        name: RECONCILE_SINGLE_INVOICE_JOB,
+        data: { invoiceJobId: pendingInvoice.id, attempt: 1 },
+      } as never);
+
+      expect(prismaMock.invoiceJob.findMany).not.toHaveBeenCalled();
+      expect(prismaMock.invoiceJob.findUnique).toHaveBeenCalledWith({
+        where: { id: pendingInvoice.id },
+        select: {
+          id: true,
+          status: true,
+          claveAcceso: true,
+          ambiente: true,
+          referenceId: true,
+          webhookUrl: true,
+        },
+      });
+      expect(webhookMock.dispatch).toHaveBeenCalledTimes(1);
+      expect(queueMock.add).not.toHaveBeenCalled();
+    });
+
+    it('should schedule next delayed attempt with progressive backoff when single invoice remains EN PROCESO', async () => {
+      const pendingInvoice = {
+        id: 'inv-single-2',
+        status: 'EN_PROCESO',
+        referenceId: 'REF-SINGLE-2',
+        claveAcceso: '0101202601179001234500110010010000000111234567811',
+        ambiente: '1',
+        webhookUrl: 'https://saas.example.com/webhook',
+      };
+      prismaMock.invoiceJob.findUnique.mockResolvedValueOnce(pendingInvoice);
+      sriSoapMock.autorizacionComprobante.mockResolvedValueOnce({
+        estado: 'EN PROCESO',
+        mensajes: [],
+        rawXml: '',
+      });
+
+      const processor = new InvoiceReconciliationProcessor(
+        prismaMock as never,
+        queueMock as never,
+        sriSoapMock as never,
+        webhookMock as never,
+      );
+
+      await processor.process({
+        name: RECONCILE_SINGLE_INVOICE_JOB,
+        data: { invoiceJobId: pendingInvoice.id, attempt: 1 },
+      } as never);
+
+      expect(queueMock.add).toHaveBeenCalledWith(
+        RECONCILE_SINGLE_INVOICE_JOB,
+        { invoiceJobId: pendingInvoice.id, attempt: 2 },
+        expect.objectContaining({
+          jobId: `reconcile-${pendingInvoice.id}-2`,
+          delay: 15 * 60_000,
+        }),
+      );
+      expect(webhookMock.dispatch).not.toHaveBeenCalled();
     });
   });
 });

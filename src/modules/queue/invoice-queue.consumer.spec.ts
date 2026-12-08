@@ -408,5 +408,38 @@ describe('InvoiceQueueConsumer — Hierarchical Certificate Resolution & Webhook
         }),
       );
     });
+
+    it('should schedule a delayed reconciliation job (5m) when invoice remains EN_PROCESO and reconciliationQueue is provided', async () => {
+      const reconciliationQueueMock = {
+        add: vi.fn().mockResolvedValue(undefined),
+      };
+      const consumerWithQueue = new InvoiceQueueConsumer(
+        prismaMock as never,
+        aesGcmMock as never,
+        xmlBuilderMock as never,
+        xadesSignerMock as never,
+        sriSoapMock as never,
+        webhookMock as never,
+        reconciliationQueueMock as never,
+      );
+
+      const timeoutErr = Object.assign(new Error('timeout of 25000ms exceeded'), {
+        code: 'ETIMEDOUT',
+      });
+      sriSoapMock.validarComprobante.mockRejectedValueOnce(timeoutErr);
+      sriSoapMock.autorizacionComprobante.mockRejectedValueOnce(timeoutErr);
+
+      const job = { data: mockJobData } as Job<InvoiceQueueJobData>;
+      await consumerWithQueue.process(job);
+
+      expect(reconciliationQueueMock.add).toHaveBeenCalledWith(
+        'reconcile-single-sri-invoice',
+        { invoiceJobId: mockJobData.invoiceJobId, attempt: 1 },
+        expect.objectContaining({
+          jobId: `reconcile-${mockJobData.invoiceJobId}-1`,
+          delay: 300_000,
+        }),
+      );
+    });
   });
 });

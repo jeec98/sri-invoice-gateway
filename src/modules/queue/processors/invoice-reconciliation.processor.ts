@@ -1,12 +1,18 @@
 import { Processor, WorkerHost, InjectQueue } from '@nestjs/bullmq';
 import { Logger, OnModuleInit } from '@nestjs/common';
 import { Job, Queue } from 'bullmq';
-import { InvoiceJob, Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
+
+type StaleInvoiceCandidate = Pick<
+  import('@prisma/client').InvoiceJob,
+  'id' | 'claveAcceso' | 'ambiente' | 'referenceId' | 'webhookUrl'
+>;
 import { PrismaService } from '../../../prisma/prisma.service';
 import {
   DEFAULT_RECONCILIATION_BATCH_SIZE,
   DEFAULT_RECONCILIATION_THRESHOLD_SEC,
   RECONCILE_INVOICES_JOB,
+  RECONCILE_SINGLE_INVOICE_JOB,
   SRI_RECONCILIATION_QUEUE,
 } from '../../invoices/invoices.constants';
 import {
@@ -15,8 +21,24 @@ import {
 } from '../../sri-soap/sri-soap-client.service';
 import { WebhookService } from '../../webhook/webhook.service';
 
+const RECONCILIATION_BACKOFF_DELAYS_MS = [
+  5 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+  60 * 60_000,
+  120 * 60_000,
+  240 * 60_000,
+  480 * 60_000,
+];
+
+export interface SingleReconciliationJobData {
+  invoiceJobId?: string;
+  attempt?: number;
+}
+
 @Processor(SRI_RECONCILIATION_QUEUE, {
   concurrency: 1,
+  stalledInterval: 120_000,
 })
 export class InvoiceReconciliationProcessor extends WorkerHost implements OnModuleInit {
   private readonly logger = new Logger(InvoiceReconciliationProcessor.name);
@@ -31,11 +53,15 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
   }
 
   async onModuleInit(): Promise<void> {
-    if (process.env.NODE_ENV === 'test' || process.env.SRI_RECONCILIATION_ENABLED === 'false') {
+    const pattern = process.env.SRI_RECONCILIATION_CRON?.trim();
+    if (
+      process.env.NODE_ENV === 'test' ||
+      process.env.SRI_RECONCILIATION_ENABLED === 'false' ||
+      !pattern
+    ) {
       return;
     }
 
-    const pattern = process.env.SRI_RECONCILIATION_CRON || '* * * * *';
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
@@ -67,7 +93,12 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
     }
   }
 
-  async process(_job?: Job): Promise<void> {
+  async process(job?: Job<SingleReconciliationJobData>): Promise<void> {
+    if (job?.name === RECONCILE_SINGLE_INVOICE_JOB && job.data?.invoiceJobId) {
+      await this.processSingleInvoice(job.data.invoiceJobId, job.data.attempt ?? 1);
+      return;
+    }
+
     const candidates = await this.findStalePendingInvoices();
     if (candidates.length === 0) {
       return;
@@ -82,7 +113,53 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
     }
   }
 
-  private async findStalePendingInvoices(): Promise<InvoiceJob[]> {
+  private async processSingleInvoice(invoiceJobId: string, attempt: number): Promise<void> {
+    const invoice = await this.prisma.invoiceJob.findUnique({
+      where: { id: invoiceJobId },
+      select: {
+        id: true,
+        status: true,
+        claveAcceso: true,
+        ambiente: true,
+        referenceId: true,
+        webhookUrl: true,
+      },
+    });
+
+    if (!invoice || (invoice.status !== 'EN_PROCESO' && invoice.status !== 'RECIBIDA')) {
+      return;
+    }
+
+    const resolved = await this.reconcileInvoice(invoice);
+    if (resolved) {
+      return;
+    }
+
+    const nextAttempt = attempt + 1;
+    if (nextAttempt > RECONCILIATION_BACKOFF_DELAYS_MS.length) {
+      this.logger.warn(
+        `Exhausted delayed reconciliation retries (${attempt}) for InvoiceJob ${invoiceJobId} [claveAcceso=${invoice.claveAcceso}].`,
+      );
+      return;
+    }
+
+    const nextDelayMs = RECONCILIATION_BACKOFF_DELAYS_MS[nextAttempt - 1];
+    await this.reconciliationQueue.add(
+      RECONCILE_SINGLE_INVOICE_JOB,
+      { invoiceJobId, attempt: nextAttempt },
+      {
+        jobId: `reconcile-${invoiceJobId}-${nextAttempt}`,
+        delay: nextDelayMs,
+        removeOnComplete: true,
+        removeOnFail: 20,
+      },
+    );
+    this.logger.log(
+      `Re-scheduled delayed reconciliation attempt ${nextAttempt} for InvoiceJob ${invoiceJobId} in ${nextDelayMs}ms`,
+    );
+  }
+
+  private async findStalePendingInvoices(): Promise<StaleInvoiceCandidate[]> {
     const thresholdSec = Number(
       process.env.SRI_RECONCILIATION_THRESHOLD_SEC || DEFAULT_RECONCILIATION_THRESHOLD_SEC,
     );
@@ -96,12 +173,19 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
         status: { in: ['EN_PROCESO', 'RECIBIDA'] },
         updatedAt: { lte: thresholdDate },
       },
+      select: {
+        id: true,
+        claveAcceso: true,
+        ambiente: true,
+        referenceId: true,
+        webhookUrl: true,
+      },
       orderBy: { createdAt: 'asc' },
       take: batchSize,
     });
   }
 
-  private async reconcileInvoice(invoice: InvoiceJob): Promise<void> {
+  private async reconcileInvoice(invoice: StaleInvoiceCandidate): Promise<boolean> {
     try {
       const authResult: SriAutorizacionResult = await this.sriSoapClient.autorizacionComprobante(
         invoice.claveAcceso,
@@ -149,7 +233,7 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
             },
           });
         }
-        return;
+        return true;
       }
 
       if (authResult.estado === 'NO AUTORIZADO') {
@@ -192,7 +276,7 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
             },
           });
         }
-        return;
+        return true;
       }
 
       // If still EN PROCESO: touch updatedAt so it is excluded until next window, no webhook
@@ -203,6 +287,7 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
           sriMessages: authResult.mensajes as unknown as Prisma.InputJsonValue,
         },
       });
+      return false;
     } catch (error: unknown) {
       const errMsg = error instanceof Error ? error.message : String(error);
       this.logger.warn(
@@ -220,6 +305,7 @@ export class InvoiceReconciliationProcessor extends WorkerHost implements OnModu
           `Could not touch updatedAt on invoice ${invoice.id}: ${touchError instanceof Error ? touchError.message : String(touchError)}`,
         );
       }
+      return false;
     }
   }
 }
