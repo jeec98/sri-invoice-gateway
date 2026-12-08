@@ -36,6 +36,7 @@ import { TaxpayersModule } from './modules/taxpayers/taxpayers.module';
                 parsed.pathname && parsed.pathname !== '/'
                   ? Number(parsed.pathname.replace('/', '')) || 0
                   : 0,
+              family: 0,
               tls: parsed.protocol === 'rediss:' ? {} : undefined,
             },
           };
@@ -46,6 +47,7 @@ import { TaxpayersModule } from './modules/taxpayers/taxpayers.module';
             port: configService.get<number>('REDIS_PORT', 6379),
             password: configService.get<string>('REDIS_PASSWORD') || undefined,
             db: Number(configService.get<number>('REDIS_DB', 0)),
+            family: 0,
           },
         };
       },

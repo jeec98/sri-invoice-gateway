@@ -12,6 +12,7 @@ const redisClientProvider: Provider = {
     const redisUrl = configService.get<string>('REDIS_URL');
     if (redisUrl) {
       return new Redis(redisUrl, {
+        family: 0,
         maxRetriesPerRequest: 3,
         enableReadyCheck: true,
         lazyConnect: true,
@@ -28,6 +29,7 @@ const redisClientProvider: Provider = {
       port,
       password,
       db,
+      family: 0,
       maxRetriesPerRequest: 3,
       enableReadyCheck: true,
       lazyConnect: true,
