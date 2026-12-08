@@ -812,8 +812,13 @@ describe('SRI Invoice Gateway — 2-Tier Multi-SaaS E2E Suite', () => {
     const throttledBody = (await resThrottled.json()) as { apiKey: string };
     const throttledApiKey = throttledBody.apiKey;
 
-    // Send 4 rapid requests to trigger 429
-    const requests = Array.from({ length: 4 }, () =>
+    // Align to the start of a 1-second window to avoid boundary flakiness, then send 6 rapid requests
+    const msIntoSecond = Date.now() % 1000;
+    if (msIntoSecond > 600) {
+      await new Promise((r) => setTimeout(r, 1020 - msIntoSecond));
+    }
+
+    const requests = Array.from({ length: 6 }, () =>
       fetch(`${baseUrl}/tenants`, {
         headers: { Authorization: `Bearer ${throttledApiKey}` },
       }),
